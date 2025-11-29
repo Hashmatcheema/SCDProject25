@@ -1,120 +1,92 @@
-const fileDB = require('./file');
-const recordUtils = require('./record');
+require('dotenv').config();
+const mongoose = require('mongoose');
 const vaultEvents = require('../events');
 
-function addRecord({ name, value }) {
-  recordUtils.validateRecord({ name, value });
-  const data = fileDB.readDB();
-  const now = new Date().toISOString();
-  const newRecord = { id: recordUtils.generateId(), name, value, createdAt: now, updatedAt: now };
-  data.push(newRecord);
-  fileDB.writeDB(data);
-  vaultEvents.emit('recordAdded', newRecord);
-  return newRecord;
+const recordSchema = new mongoose.Schema({
+  name: { type: String, required: true },
+  value: { type: String, required: true },
+  createdAt: { type: Date, default: Date.now },
+  updatedAt: { type: Date, default: Date.now }
+});
+
+const Record = mongoose.model('Record', recordSchema);
+
+async function connectDB() {
+  if (mongoose.connection.readyState === 0) {
+    await mongoose.connect(process.env.MONGO_URI, {
+      useNewUrlParser: true,
+      useUnifiedTopology: true
+    });
+    console.log('Connected to MongoDB');
+  }
 }
 
-function listRecords() {
-  return fileDB.readDB();
-}
-
-function updateRecord(id, newName, newValue) {
-  const data = fileDB.readDB();
-  const record = data.find(r => r.id === id);
-  if (!record) return null;
-  record.name = newName;
-  record.value = newValue;
-  record.updatedAt = new Date().toISOString();
-  fileDB.writeDB(data);
-  vaultEvents.emit('recordUpdated', record);
+async function addRecord({ name, value }) {
+  await connectDB();
+  const record = new Record({ name, value });
+  await record.save();
+  vaultEvents.emit('recordAdded', record.toObject());
   return record;
 }
 
-function deleteRecord(id) {
-  let data = fileDB.readDB();
-  const record = data.find(r => r.id === id);
-  if (!record) return null;
-  data = data.filter(r => r.id !== id);
-  fileDB.writeDB(data);
-  vaultEvents.emit('recordDeleted', record);
+async function listRecords() {
+  await connectDB();
+  return await Record.find().sort({ createdAt: -1 });
+}
+
+async function updateRecord(id, newName, newValue) {
+  await connectDB();
+  const record = await Record.findByIdAndUpdate(
+    id,
+    { name: newName, value: newValue, updatedAt: Date.now() },
+    { new: true }
+  );
+  if (record) vaultEvents.emit('recordUpdated', record.toObject());
   return record;
 }
 
-function searchRecords(keyword) {
-  const data = fileDB.readDB();
-  const lower = keyword.toLowerCase();
-  const isNumeric = /^\d+$/.test(keyword);
-
-  return data.filter(r => {
-    const matchesName = r.name && r.name.toLowerCase().includes(lower);
-    const matchesId = isNumeric && String(r.id) === keyword;
-    return matchesName || matchesId;
-  });
+async function deleteRecord(id) {
+  await connectDB();
+  const record = await Record.findByIdAndDelete(id);
+  if (record) vaultEvents.emit('recordDeleted', record.toObject());
+  return record;
 }
 
-// sorted view 
-function getSortedRecords(field, order = 'asc') {
-  const data = [...fileDB.readDB()];
-  const factor = order.toLowerCase() === 'desc' ? -1 : 1;
-
-  if (field === 'name') {
-    data.sort((a, b) => a.name.localeCompare(b.name) * factor);
-  } else if (field === 'createdAt') {
-    data.sort(
-      (a, b) =>
-        (new Date(a.createdAt || 0) - new Date(b.createdAt || 0)) * factor
-    );
-  }
-
-  return data;
+async function searchRecords(keyword) {
+  await connectDB();
+  const isObjectId = mongoose.Types.ObjectId.isValid(keyword);
+  const query = isObjectId 
+    ? { _id: keyword }
+    : { name: { $regex: keyword, $options: 'i' } };
+  return await Record.find(query);
 }
 
-// Vault stats
-function getStats() {
-  const data = fileDB.readDB();
-  const total = data.length;
+async function getSortedRecords(field, order = 'asc') {
+  await connectDB();
+  const sortObj = {};
+  sortObj[field === 'name' ? 'name' : 'createdAt'] = order === 'desc' ? -1 : 1;
+  return await Record.find().sort(sortObj);
+}
 
-  if (total === 0) {
-    return {
-      totalRecords: 0,
-      lastModified: null,
-      longestName: null,
-      earliestRecord: null,
-      latestRecord: null
-    };
-  }
-
-  let longestNameRecord = data[0];
-  let earliest = data[0];
-  let latest = data[0];
-
-  for (const r of data) {
-    if (r.name && r.name.length > (longestNameRecord.name || '').length) {
-      longestNameRecord = r;
-    }
-
-    if (r.createdAt && new Date(r.createdAt) < new Date(earliest.createdAt || 0)) {
-      earliest = r;
-    }
-
-    if (r.createdAt && new Date(r.createdAt) > new Date(latest.createdAt || 0)) {
-      latest = r;
-    }
-  }
-
-  const lastModified = data.reduce((acc, r) => {
-    const t = new Date(r.updatedAt || r.createdAt || 0);
-    return t > acc ? t : acc;
-  }, new Date(0));
-
+async function getStats() {
+  await connectDB();
+  const total = await Record.countDocuments();
+  const agg = await Record.aggregate([
+    { $group: {
+        _id: null,
+        longestName: { $max: { length: { $strLenCP: "$name" }, name: "$name" } },
+        earliest: { $min: "$createdAt" },
+        latest: { $max: "$createdAt" },
+        lastModified: { $max: "$updatedAt" }
+    }}
+  ]);
+  const stats = agg[0] || {};
   return {
     totalRecords: total,
-    lastModified,
-    longestName: {
-      name: longestNameRecord.name,
-      length: longestNameRecord.name.length
-    },
-    earliestRecord: earliest.createdAt || null,
-    latestRecord: latest.createdAt || null
+    lastModified: stats.lastModified,
+    longestName: stats.longestName ? { name: stats.longestName.name, length: stats.longestName.length } : null,
+    earliestRecord: stats.earliest,
+    latestRecord: stats.latest
   };
 }
 
