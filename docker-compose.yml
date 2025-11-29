@@ -1,0 +1,36 @@
+version: '3.8'
+
+services:
+  mongo:
+    image: mongo:7
+    container_name: vault-mongo
+    restart: unless-stopped
+    volumes:
+      - mongo-data:/data/db
+    networks:
+      - vault-network
+
+  app:
+    build: .
+    container_name: vault-app
+    restart: unless-stopped
+    env_file:
+      - .env
+    depends_on:
+      - mongo
+    volumes:
+      - .:/app
+      - /app/node_modules
+      - ./backups:/app/backups
+    networks:
+      - vault-network
+
+
+volumes:
+  mongo-data:
+
+networks:
+  vault-network:
+    driver: bridge
+    name: vault-private-network
+    external: false
